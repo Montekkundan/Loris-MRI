@@ -7,7 +7,7 @@ from pathlib import Path
 
 import lib.exitcode
 from lib.dcm2bids_imaging_pipeline_lib.base_pipeline import BasePipeline
-from lib.logging import log_error_exit, log_verbose
+from lib.logging import log_error_exit, log_verbose, write_to_log_file
 
 
 class DicomArchiveLoaderPipeline(BasePipeline):
@@ -66,18 +66,12 @@ class DicomArchiveLoaderPipeline(BasePipeline):
         # ------------------------------------------------------------------------------------------
         self.excluded_series_desc_regex_list = self.config_db_obj.get_config("excluded_series_description")
         self.nifti_files_to_insert = self._get_nifti_files_to_insert()
-        self.file_to_insert_count = len(self.nifti_files_to_insert) + 1
-        if self.file_to_insert_count < 1:
-            message = "No data could be converted into valid NIfTI files."
-            if type(self.excluded_series_desc_regex_list) is str:
-                message += f"{self.excluded_series_desc_regex_list} will not be considered!"
-            else:
-                message += f"{', '.join(self.excluded_series_desc_regex_list)} will not be considered!"
-            log_error_exit(self.env, message, lib.exitcode.NO_VALID_NIfTI_CREATED)
+        if not self.nifti_files_to_insert:
+            log_verbose(self.env, "All NIfTI files with matching JSON sidecars were excluded by configuration.")
         else:
             log_verbose(self.env, (
                 f"Number of NIfTI files that will be considered for insertion into the database: "
-                f"{self.file_to_insert_count}"
+                f"{len(self.nifti_files_to_insert)}"
             ))
 
         # ------------------------------------------------------------------------------------------
@@ -175,7 +169,13 @@ class DicomArchiveLoaderPipeline(BasePipeline):
         )
 
         stdout, _ = dcm2niix_process.communicate()
-        log_verbose(self.env, str(stdout))
+        message = str(stdout)
+        # The notification spool uses a MySQL TEXT column (65,535 bytes).
+        if len(message.encode("utf-8")) > 65_535:
+            write_to_log_file(self.env, message)
+            log_verbose(self.env, "dcm2niix output exceeded the notification limit. See the processing log.")
+        else:
+            log_verbose(self.env, message)
 
         return nifti_tmp_dir
 
@@ -210,15 +210,18 @@ class DicomArchiveLoaderPipeline(BasePipeline):
         # organize the files created by dcm2niix as a list of dictionaries with paths to the NIfTI,
         # JSON, BVAL and BVEC files if found on the filesystem for a given NIfTI file
         nifti_files_to_insert_list = []
+        has_nifti_with_sidecar = False
         for nifti_filename in nifti_files_list:
             nifti_file_path = os.path.join(self.nifti_tmp_dir, nifti_filename)
             json_file_path = nifti_file_path.replace(".nii.gz", ".json")
             bval_file_path = nifti_file_path.replace(".nii.gz", ".bval")
             bvec_file_path = nifti_file_path.replace(".nii.gz", ".bvec")
 
-            # skip if JSON file does not exist or series description should be excluded from
-            # insertion
-            if not os.path.isfile(json_file_path) or self._is_series_description_to_be_excluded(json_file_path):
+            if not os.path.isfile(nifti_file_path) or not os.path.isfile(json_file_path):
+                continue
+
+            has_nifti_with_sidecar = True
+            if self._is_series_description_to_be_excluded(json_file_path):
                 continue
 
             with open(json_file_path) as json_file:
@@ -235,6 +238,13 @@ class DicomArchiveLoaderPipeline(BasePipeline):
                 nifti_file_dict["bvec_file"] = bvec_file_path
 
             nifti_files_to_insert_list.append(nifti_file_dict)
+
+        if not has_nifti_with_sidecar:
+            log_error_exit(
+                self.env,
+                "Conversion produced no NIfTI files with matching JSON sidecars.",
+                lib.exitcode.NO_VALID_NIfTI_CREATED,
+            )
 
         # sort list of nifti files per series number
         sorted_nifti_files_to_insert_list = sorted(nifti_files_to_insert_list, key=lambda x: x["SeriesNumber"])
